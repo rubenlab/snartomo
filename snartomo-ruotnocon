@@ -1,0 +1,368 @@
+#!/bin/bash
+
+# Default values
+IMOD_BIN=$( dirname $(which header) )  # IMOD executable directory
+SNARTOMO_RUOTNOCON_SD=3.0       # Contours with eTomo residuals greater than this multiple of sigma will be removed
+SNARTOMO_RUOTNOCON_NM=999.9     # Residual cutoff in nanometers, lower of this and the sigma cutoff will be used
+end_step=6                      # Default end step for batchruntomo if no reconstruction requested
+outdir=Ruotnocon                # Output top-level directory
+imgdir=Images                   # Image directory (in ${outdir})
+cmd_file=commands.txt           # Output commands file (in ${outdir})
+set_file=settings.txt           # Output settings file (in ${outdir})
+main_log=ruotnocon.txt          # Main log file (in ${outdir})
+warn_log=warnings.txt           # Warnings log (in ${outdir})
+verbosity=5                     # Verbosity level
+#                               #   0: prints minimum
+#                               #   1: prints brief overall summary
+#                               #   2: prints one-time warnings, more thorough sanity check
+#                               #   3: prints summary for each tomogram
+#                               #   4: (default) prints commands to log file
+#                               #   5: prints confirmation on inputs
+#                               #   7: prints full IMOD info
+#                               #   8: shows backup events
+
+function parse_command_line() {
+###############################################################################
+#   Function:
+#     Parses command line
+#
+#   Passed arguments:
+#     ${@} : command-line arguments
+#
+#   Global variables:
+#     vars : final options array
+#     verbose : shortened copy of vars[verbosity]
+#
+###############################################################################
+
+  add_argument "outdir" "${outdir}" "Output directory" "ANY"
+  add_argument "sd" "${SNARTOMO_RUOTNOCON_SD}" "Contours with residuals greater than this multiple of sigma will be removed" "FLOAT"
+  add_argument "nm" "${SNARTOMO_RUOTNOCON_NM}" "Residual cutoff in nanometers, lower of this and the sigma cutoff will be used" "FLOAT"
+  add_argument "skip_ruotnocon" "false" "Flag to skip contour-removal and instead perform full alignment" "BOOL"
+  add_argument "batch_directive" "batchDirective.adoc" "IMOD eTomo batch directive file, in each tomogram directory" "ANY"
+  add_argument "overwrite" "false" "Flag to overwrite pre-existing output directory" "BOOL"
+  add_argument "do_recon" "false" "Flag to compute 3D reconstruction" "BOOL"
+  add_argument "end_step" "${end_step}" "Ending step for batchruntomo (only if skipping reconstruction)" "INT"
+  add_argument "testing" "false" "Testing flag" "BOOL"
+  add_argument "verbosity" "${verbosity}" "Verbosity level (0..8)" "INT"
+  add_argument "imod_dir" "${IMOD_BIN}" "IMOD executable directory" "ANY"
+  add_argument "intermeds" "false" "Flag to save Ruotnocon intermediates" "BOOL"
+  add_argument "debug" "false" "Flag for debugging" "BOOL"
+
+  dynamic_parser "${@}"
+# #   print_vars
+# #   printf "'%s'\n" "${ARGS[@]}" ; exit
+
+  # We're going to use this variable a lot
+  verbose="${vars[verbosity]}"
+}
+
+function main() {
+  # BASH arrays can't returned, so declare them here
+  declare -A original_vars
+  declare -a var_sequence
+  declare -A vars
+
+  # Parse command line
+  SNARTOMO_DIR="$( realpath $(dirname $BASH_SOURCE) )"
+  source "${SNARTOMO_DIR}/argumentparser_dynamic.sh"
+  source "${SNARTOMO_DIR}/snartomo-shared.bash"
+  parse_command_line "${@}"
+
+  # For compatibility
+  vars[no_redo3d]=false
+  vars[do_laudiseron]=false
+  vars[ruotnocon_sd]="${vars[sd]}"
+  vars[ruotnocon_nm]="${vars[nm]}"
+  if [[ ${vars[skip_ruotnocon]} == true ]] ; then
+    vars[do_ruotnocon]=false
+  else
+    vars[do_ruotnocon]=true
+  fi
+
+  # First positional parameter assumed to be input directory
+  if [[ "${#ARGS[@]}" -lt 1 ]]; then
+    echo -e "\nERROR!! Input directory is a required parameter!\n"
+    print_usage
+    exit
+  fi
+
+  indir=${ARGS[0]}
+  ruotnocon_create_directories "${@}"
+  main_log=${vars[outdir]}/${main_log}
+  set_file=${vars[outdir]}/${set_file}
+  warn_log=${vars[outdir]}/${warn_log}
+
+  # Validate Python environment
+  validated=true
+  check_python "${main_log}" "('numpy' 'matplotlib' 'argparse')"
+
+  if [[ "$validated" == false ]]; then
+    vprint "  Missing required Python libraries, exiting...\n" "0+" "${main_log}"
+    exit 4
+  else
+    vprint "  Found required Python libraries Continuing...\n" "1+" "${main_log}"
+  fi
+
+  # Computing 3D reconstructions is off by default
+  if [[ "${vars[do_recon]}" == true ]] ; then
+    start_end="-start 6"
+    vprint "  Computing 3D reconstructions\n" "1+" "${main_log}"
+  else
+    start_end="-start 6 -end ${vars[end_step]}"
+    vprint "  NOT computing 3D reconstruction (include flag '--do_recon' to override)\n" "1+" "${main_log}"
+  fi
+
+  # Get directories
+  dir_list=$(find ${indir} -maxdepth 1 -mindepth 1 -type d | sort -n)
+# # #   printf "dir_list '%s'\n" "${dir_list[@]}" ; exit
+
+  # Some global variables for compatibility with shared libraries
+  time_format='%Y-%m-%d %T'
+  do_pace=true  # writes stuff to log file if not to screen
+  contour_imgdir='.'
+  newstack_ext=''
+
+  for curr_dir in $dir_list; do
+    vprint "  Working on: '$curr_dir'" "3+" "${main_log}"
+
+    # Make sure batch directive exists
+    curr_adoc="${curr_dir}/${vars[batch_directive]}"
+    if ! [[ -f "$curr_adoc" ]] ; then
+      vprint "    WARNING! Didn't find ADOC file: '$curr_adoc', skipping...\n" "1+" "${main_log}"
+    else
+      vprint "    Found ADOC file: '$curr_adoc'" "5+" "${main_log}"
+
+      # Check if MRC stack exists
+      mrc_base="$(basename $curr_dir).mrc"
+      tomo_base="${mrc_base%.mrc}"
+      reordered_stack="$curr_dir/${tomo_base}.mrc"
+      if ! [[ -f "$reordered_stack" ]] ; then
+        vprint "    WARNING! Didn't find MRC file: '$reordered_stack', checking ADOC for alternative extension..." "1+" "${main_log}"
+
+        # Check ADOC for '.st' extension
+        if grep -q "setupset.copyarg.stackext" "$curr_adoc" ; then
+          local stack_ext=$(\grep "setupset.copyarg.stackext" "$curr_adoc" | sed 's/\r//' | cut -d = -f 2 | xargs)
+          reordered_stack="$curr_dir/${tomo_base}.${stack_ext}"
+          echo "    147: Trying '${reordered_stack}'..."
+        fi
+      fi
+
+      if ! [[ -f "$reordered_stack" ]] ; then
+        vprint "    WARNING! Didn't find stack file: '$reordered_stack', skipping...\n" "1+" "${main_log}"
+      else
+        vprint "    Found MRC file: '$reordered_stack'" "5+" "${main_log}"
+
+        angles_list="$curr_dir/$tomo_base.rawtlt"
+        tomo_root="$curr_dir/$tomo_base"
+        tomo_dir="${tomo_base}"
+
+        # Check for presence of rawtlt file
+        do_continue=true
+        stack_mics=$(${vars[imod_dir]}/header $reordered_stack | grep sections | rev | cut -d' ' -f1 | rev)
+        if ! [[ -f "$angles_list" ]] ; then
+          vprint "    WARNING! Didn't find rawtilt file '$angles_list'. Trying to generate..." "5+" "${main_log}"
+
+          mdoc_file="$curr_dir/$tomo_base.mdoc"
+          if ! [[ -f "$mdoc_file" ]] ; then
+            vprint "      WARNING! Found neither '$angles_list' nor MDOC file '$mdoc_file'. Skipping..." "1+" "${main_log}"
+            do_continue=false
+          else
+            grep "TiltAngle" "$mdoc_file" | awk '{print $3}' | sed 's/\r//' | sort -n >> $angles_list
+            vprint "      Didn't find '$angles_list' but did find MDOC file '$mdoc_file'. Continuing..." "5+" "${main_log}"
+          fi
+        fi
+        # End rawtlt IF-THEN
+
+        if [[ "${do_continue}" != false ]]; then
+          # Get number of micrographs in rawtlt
+          ts_mics=$(wc -l $angles_list | cut -d' ' -f 1)
+
+          # Sanity check: length of rawtlt file
+          if [[ $stack_mics -ne $ts_mics ]] ; then
+            vprint "    WARNING! Number of micrographs in stack ($stack_mics) different from number in rawtilt file ($ts_mics), skipping...\n" "1+" "${main_log}"
+          else
+            vprint "    OK: Number of micrographs in stack ($stack_mics) equals number in rawtilt file ($ts_mics)\n" "5+" "${main_log}"
+          fi
+
+          # Create links for necessary files
+          if ! [[ -d "${vars[outdir]}/$tomo_dir" ]] ; then
+            mkdir ${vars[outdir]}/${tomo_dir}
+          fi
+          do_warn=true
+          link_or_copy $(realpath $reordered_stack) ${vars[outdir]}/${tomo_dir}/ "${main_log}"
+          link_or_copy $(realpath $angles_list)     ${vars[outdir]}/${tomo_dir}/ "${main_log}"
+          link_or_copy $(realpath $curr_adoc)       ${vars[outdir]}/${tomo_dir}/ "${main_log}"
+
+          if [[ "${vars[do_ruotnocon]}" == true ]] ; then
+            if [[ "$verbose" -ge 7 ]] ; then
+              wrapper_etomo "${tomo_base}" "${ts_mics}" "${vars[do_laudiseron]}"  "-end 6" | tee -a "${main_log}"
+
+              ruotnocon_wrapper "${tomo_dir}" "${tomo_base}" | tee -a "${main_log}"
+              if [[ "${vars[testing]}" == false ]] ; then
+                vprint "$(date +"$time_format"): Removed ${num_bad_residuals}/${num_chunks} contours based on residuals" "1+" "=${main_log}"
+              fi
+
+              wrapper_etomo "${tomo_base}" "${ts_mics}" "false" "${start_end}" | tee -a "${main_log}"
+            else
+              wrapper_etomo "${tomo_base}" "${ts_mics}" "${vars[do_laudiseron]}"  "-end 6" >> "${main_log}"
+
+              ruotnocon_wrapper "${tomo_dir}" "${tomo_base}" "${vars[intermeds]}" >> "${main_log}"
+              if [[ "${vars[testing]}" == false ]] ; then
+                vprint "    Removed ${num_bad_residuals}/${num_chunks} contours based on residuals" "4+" "${main_log}"
+              fi
+
+              wrapper_etomo "${tomo_base}" "${ts_mics}" "false" "${start_end}" >> "${main_log}"
+            fi
+          fi
+          # End continue IF-THEN
+
+        # ...else not removing bad contours
+        else
+          if [[ "$verbose" -ge 7 ]]; then
+            wrapper_etomo "${tomo_base}" "${ts_mics}" "false" "" | tee -a "${main_log}"
+          else
+            wrapper_etomo "${tomo_base}" "${ts_mics}" "false" "" >> "${main_log}"
+          fi
+        fi
+        # End ruotnocon IF-THEN
+
+        # Print residual to screen
+        if [[ "$verbose" -ge 4 ]] && [[ "${vars[testing]}" == false ]] ; then
+          # Print residuals before & after
+          more ${vars[outdir]}/${tomo_dir}/batchruntomo.log | \grep Final | xargs -L 1 | cut -d ' ' -f 4-9 | sed 's/^/    /'
+          # (xargs -L 1 processes each line separately)
+          echo
+        fi
+      fi
+      # End stack IF-THEN
+    fi
+    # End adoc IF-THEN
+  done
+  # End directory loop
+
+  echo "Done!"
+}
+
+function print_usage() {
+  echo "USAGE:   $(basename $0) <input_directory> <options>"
+  echo "  Each tilt series is assumed to be in a separate subdirectory under the input directory"
+  echo
+  echo "DRY RUN: $(basename $0) <input_directory> --testing"
+  echo
+  echo "To list options & defaults, type:"
+  echo "  $(basename $0) --help"
+  echo
+}
+
+function ruotnocon_create_directories() {
+###############################################################################
+#   Functions:
+#     Creates directories
+#     Writes command line to commands file
+#     Writes settings to settings file
+#
+#   Calls function:
+#     print_arguments
+#
+#   Global variables:
+#     vars
+#     verbose
+#     imgdir
+#     cmd_file
+#     set_file
+#
+###############################################################################
+
+  # Remove output directory if '--overwrite' option chosen
+  if [[ "${vars[overwrite]}" == true ]]; then
+    if [[ -d "${vars[outdir]}" ]]; then
+      if [[ "$verbose" -ge 1 ]]; then
+        echo -e "Removing directory '${vars[outdir]}/'..."
+      fi
+
+      rm -rf "${vars[outdir]}" 2> /dev/null
+      local rm_status=$?
+
+      if [[ "${rm_status}" -ne 0 ]]; then
+          echo "ERROR!! Can't delete '${vars[outdir]}'!"
+
+        # Check owner
+        dir_owner=$(stat -c '%U' "${vars[outdir]}")
+
+        if [[ "${dir_owner}" != "$(whoami)" ]]; then
+          echo "  Owner of '${vars[outdir]}' is '${dir_owner}'!"
+          echo "  Use a different directory, or ask them to change the permissions!"
+          echo "  Exiting..."
+          echo
+          exit
+        fi
+      fi
+    fi
+    # End outdir-exists IF-THEN
+  fi
+  # End overwrite IF-THEN
+
+  if [[ "${vars[do_ruotnocon]}" == true ]] && [[ "${vars[testing]}" == false ]] ; then
+    mkdir -pv "${vars[outdir]}/${imgdir}" 2> /dev/null
+  else
+    mkdir -pv "${vars[outdir]}" 2> /dev/null
+  fi
+
+  # Write command line to output directory
+  echo -e "$0 ${@}\n" >> "${vars[outdir]}/${cmd_file}"
+
+  print_arguments > "${vars[outdir]}/${set_file}"
+
+  # Insert arguments on line 4 (immediately after 'GLOBAL SETTINGS')
+  sed -i "4i\    indir  \t${indir} \tInput directory" "${vars[outdir]}/${set_file}"
+# # #   echo -e "    indir  \t${indir} \tInput directory" >> "${vars[outdir]}/${set_file}"
+
+  if [[ "${verbose}" -ge 1 ]]; then
+    echo -e "Wrote settings to ${vars[outdir]}/${set_file}\n"
+  fi
+}
+
+function link_or_copy() {
+###############################################################################
+#   Function:
+#     Creates a symbolic link or if unsuccessful copies
+#
+#   Positional variables:
+#     1. source file
+#     2. target directory
+#     3. log file
+#
+#   Calls functions:
+#     vprint
+#
+#   Global variables:
+#     do_warn
+#
+###############################################################################
+
+  local source_file=$1
+  local target_dir=$2
+  local log_file=$3
+
+  # Try to create link
+  ln -sf $(realpath $source_file) ${target_dir} 2> /dev/null
+  local ln_status=$?
+
+  if [[ "${ln_status}" -ne 0 ]]; then
+    if [[ "$verbose" -ge 1 ]] && [[ $do_warn == true ]] ; then
+      vprint "    Can't create symbolic links at '${target_dir}'. Copying instead..." "1+" "${log_file}"
+    fi
+
+    if [[ "${verbose}" -ge 7 ]]; then
+      \cp -v $(realpath $source_file) ${target_dir} | sed 's/^/    /'
+    else
+      do_warn=false
+      \cp $(realpath $source_file) ${target_dir}
+    fi
+  fi
+}
+
+########################################################################################
+
+main "$@"

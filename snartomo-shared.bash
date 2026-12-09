@@ -4067,6 +4067,7 @@ function wrapper_etomo() {
 #     
 #   Calls functions:
 #     vprint
+#     run_laudiseron
 #     quiet_touch
 #   
 #   Global variables:
@@ -4194,6 +4195,10 @@ function wrapper_etomo() {
   #     1) sorted-residual plot file
   #     2) residual cutoff, units of sigma
   #   
+  #   Calls functions:
+  #     sort_sanity
+  #     vprint
+  #
   #   Global variables:
   #     tomo_dir
   #     sort_exe : from sort_sanity()
@@ -4484,7 +4489,6 @@ function ruotnocon_wrapper() {
       remove_contours
       
       # Get z-scale factor
-# # #       local zscale=$(${contour_imod_dir}/imodinfo -a ${fid_file} | grep scale | grep -v refcurscale | rev | cut -d" " -f1 | rev)
       local zscale=$(${contour_imod_dir}/imodinfo -a ${fid_file} | grep scale | grep -v refcurscale | awk '{print $NF}')
 
       # Convert to FID model
